@@ -8,8 +8,8 @@ methods live in stream-private.go.
 
 GENERAL PATTERN FOR EACH WATCH*:
   1. Validate the input arguments (symbol non-empty, depth allowed, ...).
-  2. Lazily start the corresponding ws.Conn under ctx (publicConn /
-     privateConn on the parent linears.Client).
+  2. Lazily start the corresponding ws.Conn (publicConn / privateConn on
+     the parent linears.Client); it lives until StreamClient.Close.
   3. Build a ws.Subscription with Topic + Handler + (optional) Reset.
   4. Subscribe; the connection performs (re)connect / auth / resubscribe
      transparently.
@@ -25,9 +25,11 @@ ERROR HANDLING:
     the next snapshot.
 
 CANCELLATION:
-  - When ctx is cancelled the supervisor terminates and the socket
-    closes. Watch* does NOT call Unsubscribe — there is no point on a
-    closed socket.
+  - Cancelling ctx neither closes the shared connection nor removes the
+    subscription: it lives until Unsubscribe or StreamClient.Close (as it
+    always did for every caller but the first). Up to v2.8.0 the ctx of the
+    FIRST Watch* owned the whole connection: cancelling it silenced every
+    stream of the client for good. Watch* does NOT call Unsubscribe.
 
 STREAM TOPIC NAMES (linear):
   - orderbook.{depth}.{symbol}    — depth = 1, 50, 200, 500.

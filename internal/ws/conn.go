@@ -14,7 +14,17 @@ RESPONSIBILITIES:
   - subscribe / unsubscribe with a topic registry that survives reconnects;
   - resubscribe after every successful (re)connect, transparently to caller;
   - dispatch incoming push frames to the per-topic handler;
-  - graceful shutdown via Close() or ctx cancellation.
+  - graceful shutdown via Close().
+
+LIFETIME:
+  The connection (supervisor + socket) lives until Close(). It is shared by
+  every Watch* of the owning client, so the ctx passed to Start bounds
+  nothing: up to v2.8.0 the supervisor ran on the ctx of the FIRST caller
+  and exited for good when that ctx was cancelled, while later Subscribe
+  calls queued "until connect" with no error — every stream of the
+  connection went silent until the process restarted. A subscription lives
+  until Unsubscribe or Close; the ctx of the Watch* that made it does not
+  remove it (as it never did for any caller but the first).
 
 DESIGN NOTES (DIFFERENCES VS. OKX-style WS):
   - Bybit identifies a subscription by a single topic string
@@ -207,12 +217,22 @@ func NewConn(cfg Config, signer *auth.Signer, log bblog.Logger, mf bbmet.Counter
 }
 
 // Start launches the background supervisor (idempotent). It returns
-// immediately; the supervisor exits when ctx is cancelled or Close is
-// called.
+// immediately.
+//
+// The supervisor lives until Close(). ctx bounds only this call (its values
+// are kept, its cancellation is NOT): the connection is shared by every
+// Watch* of the client, so its lifetime cannot belong to whichever caller
+// happened to be first (see LIFETIME in the file header). Start after Close
+// is a no-op.
 func (c *Conn) Start(ctx context.Context) {
 	c.startOnce.Do(func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed {
+			return // Close() came first: nothing to supervise
+		}
 		var supCtx context.Context
-		supCtx, c.cancel = context.WithCancel(ctx)
+		supCtx, c.cancel = context.WithCancel(context.WithoutCancel(ctx))
 		go c.supervise(supCtx)
 	})
 }

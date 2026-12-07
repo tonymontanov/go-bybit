@@ -11,6 +11,25 @@ documented in this file. The project follows [Semantic Versioning].
 
 ## [Unreleased]
 
+## [v2.8.1] — 2026-12-07
+
+WebSocket connection lifetime. Non-breaking.
+
+### Fixed
+
+- **WS: a connection no longer dies with the ctx of the first `Watch*`.**
+  The supervisor of a shared public / private connection ran on the ctx of
+  the first caller; when that ctx was cancelled it exited for good and
+  every other and every later subscription of the client silently received
+  nothing (later `Subscribe` calls queued "until connect" with no error).
+  A consumer hit it on a symbol hot-swap and when it cancelled a
+  `WatchPositions` attempt to resubscribe. The connection now lives
+  until `StreamClient.Close` (`context.WithoutCancel` in `ws.Conn.Start`,
+  the same fix as go-okx v2.8.1); `Start` after `Close` is a no-op.
+  Cancelling the ctx of a `Watch*` does not remove its subscription — it
+  lives until `Unsubscribe` / `StreamClient.Close`, as it always did for
+  every caller but the first.
+
 ## [v2.8.0] — 2026-11-24
 
 Connection liveness: a stalled REST connection or WebSocket is replaced

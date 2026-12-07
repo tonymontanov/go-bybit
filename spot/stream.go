@@ -8,10 +8,12 @@ methods live in stream-private.go.
 
 GENERAL PATTERN FOR EACH WATCH*:
   1. Validate the input arguments (symbol non-empty, depth allowed, ...).
-  2. Lazily start the spot public ws.Conn under ctx.
+  2. Lazily start the spot public ws.Conn; it lives until
+     StreamClient.Close.
   3. Build a ws.Subscription with Topic + Handler + (optional) Reset.
   4. Subscribe; the connection performs (re)connect / auth / resubscribe
-     transparently.
+     transparently. Cancelling ctx neither closes the connection nor
+     removes the subscription (see linears/stream.go, CANCELLATION).
 
 ERROR HANDLING:
   - Local parse errors are logged and the bad frame is dropped — calling

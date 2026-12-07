@@ -134,7 +134,8 @@ func (c *Client) Signer() *auth.Signer { return c.signer }
 func (c *Client) REST() *rest.Client { return c.rest }
 
 // Close releases idle HTTP connections. WS connections owned by domain
-// sub-clients close on their own contexts.
+// sub-clients live until their StreamClient.Close (linears / spot); the ctx
+// of a Watch* call neither closes them nor removes the subscription.
 func (c *Client) Close() error {
 	if c == nil {
 		return nil
