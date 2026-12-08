@@ -18,9 +18,10 @@ Coverage:
                             (marketUnit / isLeverage echoed)
   - CreateOrder happy:      /v5/order/create
   - CreateOrder reject:     retCode != 0 → typed *bberr.Error
-  - ModifyOrder 10001:      idempotent SUCCESS path
+  - ModifyOrder 10001:      surfaced as *bybit.Error, any retMsg
   - CancelAllOrders:        /v5/order/cancel-all returns N rows
   - CreateBatchOrders:      partial-failure agg + per-row Code
+  - ModifyBatchOrders 10001: per-row and request-level 10001 in the error
 
 Tests use a local httptest.Server; no network calls are made.
 */
@@ -443,39 +444,59 @@ func TestContract_CreateOrder_RetCodeReject(t *testing.T) {
 	}
 }
 
-// TestContract_ModifyOrder_IdempotentOn10001 — Bybit replies retCode=10001
-// when the requested amend is a no-op (qty/price unchanged). The SDK
-// MUST treat this as a successful idempotent path, returning err=nil
-// and the request-side fields echoed in the OrderInfo.
-func TestContract_ModifyOrder_IdempotentOn10001(t *testing.T) {
+// TestContract_ModifyOrder_10001SurfacesAsError — Bybit uses retCode
+// 10001 for any "params error"; an amend whose price / qty equal the
+// current ones ("order not modified") is only one of its cases. The SDK
+// must not turn any of them into a success: it returns the typed
+// *bybit.Error with the code and retMsg, so the consumer can tell a no-op
+// amend from a rejected one. Before v2.8.2 every 10001 came back as a
+// synthetic success with the request echoed.
+func TestContract_ModifyOrder_10001SurfacesAsError(t *testing.T) {
 	t.Parallel()
-	const fixture = `{
-		"retCode":10001,"retMsg":"order not modified",
-		"result":{},"retExtInfo":{},"time":0
-	}`
-	var _, client = mockBybit(t, map[string]string{
-		"/v5/order/amend": fixture,
-	})
-	var info bybitspottypes.OrderInfo
-	var err error
-	info, err = spotOf(client).Trading().ModifyOrder(context.Background(), bybitspottypes.ModifyOrderRequest{
-		Symbol:   "BTCUSDT",
-		OrderID:  "o-42",
-		NewPrice: dq("27000"),
-	})
-	if err != nil {
-		t.Fatalf("ModifyOrder must NOT error on retCode=10001 (idempotent), got %v", err)
+	type tcase struct {
+		name   string
+		retMsg string
 	}
-	if info.OrderID != "o-42" {
-		t.Fatalf("OrderID echo: got %q", info.OrderID)
+	var cases []tcase = []tcase{
+		{name: "order not modified", retMsg: "order not modified"},
+		{name: "params error", retMsg: "params error: qty invalid"},
 	}
-	if !info.Price.Equal(dq("27000")) {
-		t.Fatalf("Price echo: got %v", info.Price)
+	var tc tcase
+	for _, tc = range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var fixture string = `{"retCode":10001,"retMsg":"` + tc.retMsg + `","result":{},"retExtInfo":{},"time":0}`
+			var _, client = mockBybit(t, map[string]string{
+				"/v5/order/amend": fixture,
+			})
+			var info bybitspottypes.OrderInfo
+			var err error
+			info, err = spotOf(client).Trading().ModifyOrder(context.Background(), bybitspottypes.ModifyOrderRequest{
+				Symbol:   "BTCUSDT",
+				OrderID:  "o-42",
+				NewPrice: dq("27000"),
+			})
+			if err == nil {
+				t.Fatalf("ModifyOrder must return the 10001 error, got nil (info %+v)", info)
+			}
+			var asErr *bybit.Error
+			if !errors.As(err, &asErr) || asErr.BybitCode != "10001" {
+				t.Fatalf("expected typed *bybit.Error with code=10001, got %v", err)
+			}
+			if !strings.Contains(asErr.Message, tc.retMsg) {
+				t.Fatalf("retMsg must reach the caller: got %q, want %q", asErr.Message, tc.retMsg)
+			}
+			if info.OrderID != "" || !info.Price.IsZero() {
+				t.Fatalf("OrderInfo must be zero-valued on error, got %+v", info)
+			}
+		})
 	}
 }
 
-// TestContract_ModifyOrder_PropagatesNonIdempotent — any retCode != 10001
-// must surface as an *bberr.Error and the OrderInfo must be zero-valued.
+// TestContract_ModifyOrder_PropagatesNonIdempotent — a non-zero retCode
+// (here 110001) must surface as an *bberr.Error and the OrderInfo must be
+// zero-valued. 10001 is covered by TestContract_ModifyOrder_10001SurfacesAsError.
 func TestContract_ModifyOrder_PropagatesNonIdempotent(t *testing.T) {
 	t.Parallel()
 	const fixture = `{
@@ -496,7 +517,7 @@ func TestContract_ModifyOrder_PropagatesNonIdempotent(t *testing.T) {
 	// 110001 is "order does not exist" — a Bybit-side validation
 	// rejection, classified as InvalidRequest by MapBybitCode. The
 	// important property here is that the SDK propagated the error
-	// rather than swallowing it as the 10001 idempotent path.
+	// as is.
 	var asErr *bybit.Error
 	if !errors.As(err, &asErr) || asErr.BybitCode != "110001" {
 		t.Fatalf("expected typed *bybit.Error with code=110001, got %v", err)
@@ -573,19 +594,24 @@ func TestContract_CreateBatchOrders_PartialFailure(t *testing.T) {
 	}
 }
 
-// TestContract_ModifyBatchOrders_10001Idempotent — per-row retCode=10001
-// must NOT contribute to the aggregated error (matches linears).
-func TestContract_ModifyBatchOrders_10001Idempotent(t *testing.T) {
+// TestContract_ModifyBatchOrders_10001RowsSurfaceInError — a per-row
+// retCode 10001 is a row rejection like any other non-zero code: it joins
+// the aggregated error, the row carries Code / Message / RejectReason. The
+// consumer decides whether "order not modified" is a no-op. Before v2.8.2
+// every 10001 row was dropped from the error.
+func TestContract_ModifyBatchOrders_10001RowsSurfaceInError(t *testing.T) {
 	t.Parallel()
 	const fixture = `{
 		"retCode":0,"retMsg":"OK",
 		"result":{"list":[
 			{"category":"spot","symbol":"BTCUSDT","orderId":"o-1","orderLinkId":"link-1"},
-			{"category":"spot","symbol":"BTCUSDT","orderId":"o-2","orderLinkId":"link-2"}
+			{"category":"spot","symbol":"BTCUSDT","orderId":"o-2","orderLinkId":"link-2"},
+			{"category":"spot","symbol":"BTCUSDT","orderId":"o-3","orderLinkId":"link-3"}
 		]},
 		"retExtInfo":{"list":[
 			{"code":10001,"msg":"order not modified"},
-			{"code":10001,"msg":"order not modified"}
+			{"code":10001,"msg":"params error: qty invalid"},
+			{"code":0,"msg":"OK"}
 		]},
 		"time":0
 	}`
@@ -597,15 +623,51 @@ func TestContract_ModifyBatchOrders_10001Idempotent(t *testing.T) {
 	results, err = spotOf(client).Trading().ModifyBatchOrders(context.Background(), []bybitspottypes.ModifyOrderRequest{
 		{Symbol: "BTCUSDT", OrderID: "o-1", NewPrice: dq("27000")},
 		{Symbol: "BTCUSDT", OrderID: "o-2", NewPrice: dq("27050")},
+		{Symbol: "BTCUSDT", OrderID: "o-3", NewPrice: dq("27100")},
 	})
-	if err != nil {
-		t.Fatalf("ModifyBatchOrders: 10001 must NOT error out, got %v", err)
+	if err == nil {
+		t.Fatalf("ModifyBatchOrders: 10001 rows must reach the aggregated error, got nil")
 	}
-	if len(results) != 2 {
+	var text string = err.Error()
+	if !strings.Contains(text, "order not modified") || !strings.Contains(text, "params error: qty invalid") {
+		t.Fatalf("both 10001 rows must be in the error, got %v", err)
+	}
+	var asErr *bybit.Error
+	if !errors.As(err, &asErr) || asErr.BybitCode != "10001" {
+		t.Fatalf("expected typed *bybit.Error with code=10001, got %v", err)
+	}
+	if len(results) != 3 {
 		t.Fatalf("results len: got %d", len(results))
 	}
-	if results[0].Code != 10001 || results[1].Code != 10001 {
-		t.Fatalf("Code propagation: got %d / %d", results[0].Code, results[1].Code)
+	if results[0].Code != 10001 || results[1].Code != 10001 || !results[2].IsOK() {
+		t.Fatalf("Code propagation: got %d / %d / %d", results[0].Code, results[1].Code, results[2].Code)
+	}
+	if results[0].Order.RejectReason != "order not modified" || results[1].Order.RejectReason != "params error: qty invalid" {
+		t.Fatalf("RejectReason: got %q / %q", results[0].Order.RejectReason, results[1].Order.RejectReason)
+	}
+}
+
+// TestContract_ModifyBatchOrders_RequestLevel10001Surfaces — a 10001 on the
+// whole amend-batch request (no rows answered) is returned to the caller.
+// Before v2.8.2 the batch filter dropped it and the caller got the
+// unanswered placeholder rows with err == nil.
+func TestContract_ModifyBatchOrders_RequestLevel10001Surfaces(t *testing.T) {
+	t.Parallel()
+	const fixture = `{"retCode":10001,"retMsg":"params error: request invalid","result":{},"retExtInfo":{},"time":0}`
+	var _, client = mockBybit(t, map[string]string{
+		"/v5/order/amend-batch": fixture,
+	})
+	var results []bybitspottypes.BatchOrderResult
+	var err error
+	results, err = spotOf(client).Trading().ModifyBatchOrders(context.Background(), []bybitspottypes.ModifyOrderRequest{
+		{Symbol: "BTCUSDT", OrderID: "o-1", NewPrice: dq("27000")},
+	})
+	if err == nil {
+		t.Fatalf("ModifyBatchOrders: request-level 10001 must surface, got nil (results %+v)", results)
+	}
+	var asErr *bybit.Error
+	if !errors.As(err, &asErr) || asErr.BybitCode != "10001" {
+		t.Fatalf("expected typed *bybit.Error with code=10001, got %v", err)
 	}
 }
 

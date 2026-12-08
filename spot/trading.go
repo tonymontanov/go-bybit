@@ -22,8 +22,13 @@ BYBIT V5 SPECIFICS (spot):
   - timeInForce=PostOnly is honoured by Bybit V5 spot only when
     orderType=Limit; the SDK enforces that pairing.
   - orderLinkId pattern: 1..36 chars [A-Za-z0-9_.-] (same as linears).
-  - retCode 10001 ("order not modified") on amend / amend-batch is
-    treated as an idempotent SUCCESS — symmetric to linears.
+  - retCode 10001 on amend / amend-batch is returned as an error like any
+    other retCode (symmetric to linears). Bybit uses 10001 for any
+    "params error"; "order not modified" (new price / qty equal the
+    current ones) is only one of its messages, so whether a 10001 is a
+    no-op is the caller's decision (*bybit.Error carries the retMsg, a
+    batch row carries Code / Message). Before v2.8.2 every 10001 was
+    turned into a success.
 
 INTERNAL STATE:
   - clOrdToOrd / ordToClOrd / createdAtMs: ID mapping caches, mirroring
@@ -51,10 +56,6 @@ import (
 // MaxBatchSize — Bybit V5 limit on batch trade endpoints for the spot
 // category. Linear and option cap higher; spot is the strictest.
 const MaxBatchSize = 10
-
-// retCodeOrderNotModified is Bybit's "no-op amend" sentinel; treated
-// here as an idempotent SUCCESS (symmetric to linears).
-const retCodeOrderNotModified = "10001"
 
 // orderLinkIDPattern — allowed characters and length for orderLinkId.
 // Bybit V5 docs §Trade > Place Order: max 36 chars, [A-Za-z0-9_.-].
@@ -138,8 +139,9 @@ func (t *TradingClient) CreateOrder(ctx context.Context, req bybitspottypes.Crea
 	return info, nil
 }
 
-// ModifyOrder amends a single spot order. retCode 10001 ("order not
-// modified") is treated as an idempotent SUCCESS — symmetric to linears.
+// ModifyOrder amends a single spot order. Any retCode != 0, 10001
+// included, is returned as *bybit.Error with a zero OrderInfo — symmetric
+// to linears (see the file header).
 func (t *TradingClient) ModifyOrder(ctx context.Context, req bybitspottypes.ModifyOrderRequest) (bybitspottypes.OrderInfo, error) {
 	var info bybitspottypes.OrderInfo
 
@@ -163,21 +165,7 @@ func (t *TradingClient) ModifyOrder(ctx context.Context, req bybitspottypes.Modi
 			Category:   string(bybit.RateLimitCategoryAmend),
 		},
 	})
-	// Idempotent path: retCode=10001 → not an error, just nothing to do.
 	if err != nil {
-		var bbErr *bybit.Error
-		if errors.As(err, &bbErr) && bbErr.BybitCode == retCodeOrderNotModified {
-			info = bybitspottypes.OrderInfo{
-				Symbol:        req.Symbol,
-				OrderID:       req.OrderID,
-				ClientOrderID: req.ClientOrderID,
-				Price:         req.NewPrice,
-				Quantity:      req.NewQuantity,
-				LeavesQty:     req.NewQuantity,
-				UpdatedAtMs:   time.Now().UnixMilli(),
-			}
-			return info, nil
-		}
 		return info, err
 	}
 
@@ -381,8 +369,8 @@ func (t *TradingClient) createBatchChunk(ctx context.Context, chunk []bybitspott
 	return out, nil
 }
 
-// ModifyBatchOrders amends a batch of spot orders. retCode 10001 rows
-// are filtered out of the aggregated error (idempotent success).
+// ModifyBatchOrders amends a batch of spot orders. Every row with a
+// non-zero code, 10001 included, is in the aggregated error.
 func (t *TradingClient) ModifyBatchOrders(ctx context.Context, reqs []bybitspottypes.ModifyOrderRequest) ([]bybitspottypes.BatchOrderResult, error) {
 	if len(reqs) == 0 {
 		return nil, nil
@@ -405,7 +393,7 @@ func (t *TradingClient) ModifyBatchOrders(ctx context.Context, reqs []bybitspott
 		}
 	}
 	if len(aggErrs) > 0 {
-		return out, filterOrderNotModifiedFromBatchErr(errors.Join(aggErrs...))
+		return out, errors.Join(aggErrs...)
 	}
 	return out, nil
 }
@@ -492,9 +480,7 @@ func (t *TradingClient) modifyBatchChunk(ctx context.Context, chunk []bybitspott
 			UpdatedAtMs:   now,
 			RateLimits:    rateLimits,
 		}
-		// Per-row idempotent: code=10001 ⇒ treat as success (no agg err).
-		var isOrderNotModified = code == 10001
-		if code != 0 && !isOrderNotModified {
+		if code != 0 {
 			info.RejectReason = msg
 			aggErrs = append(aggErrs, &bybit.Error{
 				Kind:      bybit.MapBybitCode(strconv.Itoa(code), msg),
@@ -855,41 +841,6 @@ func resolveOrderType(req bybitspottypes.CreateOrderRequest) bybitspottypes.Orde
 // server-side default (GTC for Limit, IOC for Market).
 func resolveTimeInForce(req bybitspottypes.CreateOrderRequest) bybitspottypes.TimeInForceType {
 	return req.TimeInForce
-}
-
-// filterOrderNotModifiedFromBatchErr drops retCode=10001 sub-errors
-// from an aggregated batch error so callers don't see "order not
-// modified" messages in the log when no real error happened. Returns
-// nil if every sub-error was a 10001.
-func filterOrderNotModifiedFromBatchErr(err error) error {
-	if err == nil {
-		return nil
-	}
-	type unwrapper interface{ Unwrap() []error }
-	var u unwrapper
-	if !errors.As(err, &u) {
-		// Single error path — drop only if it's exactly a 10001.
-		var bbErr *bybit.Error
-		if errors.As(err, &bbErr) && bbErr.BybitCode == retCodeOrderNotModified {
-			return nil
-		}
-		return err
-	}
-	var kept []error
-	var children []error = u.Unwrap()
-	var i int
-	for i = 0; i < len(children); i++ {
-		var ch error = children[i]
-		var bbErr *bybit.Error
-		if errors.As(ch, &bbErr) && bbErr.BybitCode == retCodeOrderNotModified {
-			continue
-		}
-		kept = append(kept, ch)
-	}
-	if len(kept) == 0 {
-		return nil
-	}
-	return errors.Join(kept...)
 }
 
 // ---------------------------------------------------------------------

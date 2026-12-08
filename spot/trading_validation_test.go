@@ -17,13 +17,11 @@ Coverage:
   - buildCancelOrderBody : same.
   - resolveOrderType / resolveTimeInForce mappings.
   - orderLinkIDPattern  : alphanumeric + ./_/- only, 1..36 chars.
-  - filterOrderNotModifiedFromBatchErr : drops 10001 from joined errors.
 */
 
 package spot
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -313,38 +311,6 @@ func TestOrderLinkIDPattern(t *testing.T) {
 		if orderLinkIDPattern.MatchString(bad[i]) {
 			t.Errorf("orderLinkIDPattern accepted invalid id %q", bad[i])
 		}
-	}
-}
-
-func TestFilterOrderNotModifiedFromBatchErr(t *testing.T) {
-	t.Parallel()
-	var notMod *bybit.Error = &bybit.Error{Kind: bybit.ErrorKindInvalidRequest, BybitCode: "10001", Message: "order not modified"}
-	var other *bybit.Error = &bybit.Error{Kind: bybit.ErrorKindInvalidRequest, BybitCode: "10002", Message: "rejected"}
-	var nonBybit error = errors.New("local validation failure")
-
-	type tcase struct {
-		name    string
-		err     error
-		wantNil bool
-	}
-	var cases []tcase = []tcase{
-		{name: "single 10001", err: notMod, wantNil: true},
-		{name: "single non-10001", err: other, wantNil: false},
-		{name: "joined all 10001", err: errors.Join(notMod, notMod), wantNil: true},
-		{name: "joined mix drops 10001", err: errors.Join(notMod, other), wantNil: false},
-		{name: "joined non-bybit + 10001", err: errors.Join(nonBybit, notMod), wantNil: false},
-		{name: "nil", err: nil, wantNil: true},
-	}
-	var tc tcase
-	for _, tc = range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			var got = filterOrderNotModifiedFromBatchErr(tc.err)
-			if (got == nil) != tc.wantNil {
-				t.Fatalf("filterOrderNotModifiedFromBatchErr: got %v, want nil=%v", got, tc.wantNil)
-			}
-		})
 	}
 }
 
