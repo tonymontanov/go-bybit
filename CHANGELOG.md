@@ -11,6 +11,29 @@ documented in this file. The project follows [Semantic Versioning].
 
 ## [Unreleased]
 
+## [v2.8.2] — 2026-12-08
+
+Spot amend: retCode 10001 is an error again. Behaviour change, no API change.
+
+### Fixed
+
+- **Spot: `ModifyOrder` / `ModifyBatchOrders` no longer turn every retCode
+  10001 into a success.** Bybit V5 answers 10001 to any "params error";
+  "order not modified" (the new price / quantity equal the current ones)
+  is only one of its messages. The spot client treated ANY 10001 as an
+  idempotent no-op: `ModifyOrder` returned an `OrderInfo` built from the
+  request with a nil error — also for a genuine parameter error — and
+  `ModifyBatchOrders` left 10001 rows out of the aggregated error (no
+  `RejectReason` on the row) and dropped a request-level 10001. Now 10001
+  is returned like any other non-zero retCode: `*bybit.Error` with the
+  venue message (single amend — a zero `OrderInfo`), a batch row carries
+  `RejectReason` and is part of `errors.Join`. The linears client always
+  worked this way.
+
+  **Migration:** a consumer that relied on the success must check
+  `BybitCode == "10001"` and the message text ("not modified") itself to
+  recognise a no-op amend.
+
 ## [v2.8.1] — 2026-12-07
 
 WebSocket connection lifetime. Non-breaking.
