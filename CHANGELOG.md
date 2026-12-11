@@ -11,6 +11,10 @@ documented in this file. The project follows [Semantic Versioning].
 
 ## [Unreleased]
 
+## [v2.9.1] — 2026-12-11
+
+- Closing a spot or linears stream prevents later subscriptions on both sockets, including when a first watch starts concurrently.
+
 ## [v2.9.0] — 2026-12-11
 
 - Spot and linears expose `StreamClient.ReconnectPrivate` and

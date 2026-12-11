@@ -39,6 +39,7 @@ package spot
 
 import (
 	"context"
+	"errors"
 	"strconv"
 
 	bybit "github.com/tonymontanov/go-bybit/v2"
@@ -61,13 +62,7 @@ func newStreamClient(c *Client) *StreamClient {
 // owned by this StreamClient. Safe to call when neither connection has
 // been opened.
 func (s *StreamClient) Close() error {
-	if s.c.publicWs != nil {
-		_ = s.c.publicWs.Close()
-	}
-	if s.c.privateWs != nil {
-		_ = s.c.privateWs.Close()
-	}
-	return nil
+	return errors.Join(s.c.publicConn().Close(), s.c.privateConn().Close())
 }
 
 // =====================================================================

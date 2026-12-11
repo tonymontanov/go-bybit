@@ -46,6 +46,7 @@ package linears
 
 import (
 	"context"
+	"errors"
 	"strconv"
 
 	bybit "github.com/tonymontanov/go-bybit/v2"
@@ -68,13 +69,7 @@ func newStreamClient(c *Client) *StreamClient {
 // by this StreamClient. It is safe to call Close even if the WS were
 // never opened.
 func (s *StreamClient) Close() error {
-	if s.c.publicWs != nil {
-		_ = s.c.publicWs.Close()
-	}
-	if s.c.privateWs != nil {
-		_ = s.c.privateWs.Close()
-	}
-	return nil
+	return errors.Join(s.c.publicConn().Close(), s.c.privateConn().Close())
 }
 
 // Unsubscribe cancels a live subscription for topic and, if the owning WS
