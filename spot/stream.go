@@ -466,3 +466,9 @@ func (s *StreamClient) WatchKline(
 	}
 	return nil
 }
+
+// ReconnectPrivate drops the current private socket and keeps its subscriptions
+// for replay by the supervisor. An idle client does not start a connection.
+func (s *StreamClient) ReconnectPrivate() error {
+	return s.c.privateConn().Reconnect()
+}

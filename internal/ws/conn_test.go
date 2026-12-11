@@ -327,3 +327,95 @@ func TestConn_TopicPrefixFallback(t *testing.T) {
 	}
 	t.Fatalf("topic prefix fallback did not deliver execution.linear push")
 }
+
+func TestConn_PrivateReconnectReplaysBeforeNextFrame(t *testing.T) {
+	var srv *fakeBybitServer = newFakeServer(t, true, func(s *fakeBybitServer) {
+		// Wait for auth, ack, then wait for subscribe + ack.
+		var _, ok = s.readUntilOp("auth", 2*time.Second)
+		if !ok {
+			t.Errorf("did not see auth op")
+			return
+		}
+		var success bool = true
+		_ = s.writeJSON(map[string]any{"op": "auth", "success": success, "ret_msg": "", "conn_id": "C1"})
+
+		_, ok = s.readUntilOp("subscribe", 2*time.Second)
+		if !ok {
+			t.Errorf("did not see subscribe op after auth")
+			return
+		}
+		_ = s.writeJSON(map[string]any{"op": "subscribe", "success": success, "conn_id": "C1"})
+		_ = s.writeJSON(map[string]any{
+			"topic": "position",
+			"data":  []any{map[string]any{"symbol": "BTCUSDT", "size": "0.01"}},
+		})
+	})
+	defer srv.close()
+
+	var order = make(chan string, 4)
+	var c *Conn = NewConn(Config{
+		URL:                     srv.wsURL(),
+		IsPrivate:               true,
+		OnPrivateReconnect:      func() { order <- "reconnect" },
+		HandshakeTimeout:        time.Second,
+		ReadTimeout:             3 * time.Second,
+		WriteTimeout:            time.Second,
+		AuthExpiresWindow:       time.Second,
+		AuthTimeout:             2 * time.Second,
+		ReconnectInitialBackoff: 5 * time.Millisecond,
+		ReconnectMaxBackoff:     50 * time.Millisecond,
+	}, auth.NewSigner("APIKEY1234", "SECRET"), nil, nil)
+	defer c.Close()
+
+	if err := c.Subscribe(&Subscription{Topic: "position", Handler: func(_, _ string, _ []byte) { order <- "frame" }}); err != nil {
+		t.Fatal(err)
+	}
+	c.Start(context.Background())
+	for i, want := range []string{"frame", "reconnect", "frame"} {
+		select {
+		case got := <-order:
+			if got != want {
+				t.Fatalf("step %d: %s, want %s", i, got, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("step %d: missing %s", i, want)
+		}
+		if i == 0 {
+			if err := c.Reconnect(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestConn_CloseWhileAwaitingAuth(t *testing.T) {
+	var authSent chan struct{} = make(chan struct{})
+	var disconnected chan struct{} = make(chan struct{})
+	var srv *fakeBybitServer = newFakeServer(t, true, func(s *fakeBybitServer) {
+		if _, ok := s.readUntilOp("auth", time.Second); !ok {
+			return
+		}
+		close(authSent)
+		s.mu.Lock()
+		var active *websocket.Conn = s.conn
+		s.mu.Unlock()
+		_ = active.SetReadDeadline(time.Time{})
+		_, _, _ = active.ReadMessage()
+		close(disconnected)
+	})
+	defer srv.close()
+	var c *Conn = NewConn(Config{URL: srv.wsURL(), IsPrivate: true, AuthTimeout: time.Minute, WriteTimeout: time.Second}, auth.NewSigner("key", "secret"), nil, nil)
+	c.Start(context.Background())
+	defer c.Close()
+	select {
+	case <-authSent:
+	case <-time.After(time.Second):
+		t.Fatal("missing auth")
+	}
+	_ = c.Close()
+	select {
+	case <-disconnected:
+	case <-time.After(time.Second):
+		t.Fatal("Close left the authenticating socket open")
+	}
+}

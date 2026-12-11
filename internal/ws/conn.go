@@ -122,6 +122,11 @@ type Subscription struct {
 // Config — parameters for a single Bybit WS connection. Populated from the
 // public root config via field-by-field copy.
 type Config struct {
+	// OnPrivateReconnect runs synchronously after a private connection authenticates
+	// and writes its subscriptions again, before reading new events. The initial
+	// connection does not invoke it. A slow callback delays frame delivery.
+	OnPrivateReconnect func()
+
 	// URL — wss://stream.bybit.com/v5/public/linear,
 	//       wss://stream.bybit.com/v5/private,
 	//       or testnet/demo equivalents.
@@ -174,7 +179,8 @@ type Conn struct {
 
 	writeMu sync.Mutex
 
-	startOnce sync.Once
+	startOnce       sync.Once
+	connectedBefore bool // accessed only by the supervisor
 
 	cReceived bbmet.Counter
 	cDropped  bbmet.Counter
@@ -274,6 +280,20 @@ func (c *Conn) Unsubscribe(topic string) error {
 	return c.sendOp(socket, "unsubscribe", []any{topic})
 }
 
+// Reconnect drops the active socket. The supervisor retains subscriptions and
+// reconnects normally. A connection already down needs no further action.
+func (c *Conn) Reconnect() error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return ErrConnClosed
+	}
+	if c.socket != nil {
+		return c.socket.Close()
+	}
+	return nil
+}
+
 // Close stops the supervisor and the underlying socket. Idempotent.
 func (c *Conn) Close() error {
 	c.mu.Lock()
@@ -362,10 +382,36 @@ func (c *Conn) connectAndRun(ctx context.Context) error {
 	}
 	c.logger.Info("ws: connected", bblog.Str("url", c.cfg.URL))
 
+	defer func() {
+		c.mu.Lock()
+		if c.socket == socket {
+			c.socket = nil
+		}
+		c.mu.Unlock()
+		_ = socket.Close()
+	}()
+
+	if c.cfg.IsPrivate {
+		// The socket is still private to the handshake. Close must interrupt
+		// a pending auth read without exposing this socket to Subscribe.
+		var stop func() bool = context.AfterFunc(ctx, func() { _ = socket.Close() })
+		err = c.performAuth(socket)
+		stop()
+		if err != nil {
+			c.cAuthFail.Inc()
+			return fmt.Errorf("auth: %w", err)
+		}
+		c.cAuthOK.Inc()
+	}
+
 	// Snapshot the current subscriptions and call Reset BEFORE we publish
 	// the new socket — that way a stale push that arrived on the previous
 	// socket cannot race with the engine reset.
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrConnClosed
+	}
 	c.socket = socket
 	var subsCopy []*Subscription = make([]*Subscription, 0, len(c.subs))
 	var s *Subscription
@@ -377,32 +423,17 @@ func (c *Conn) connectAndRun(ctx context.Context) error {
 	}
 	c.mu.Unlock()
 
-	defer func() {
-		c.mu.Lock()
-		if c.socket == socket {
-			c.socket = nil
-		}
-		c.mu.Unlock()
-		_ = socket.Close()
-	}()
-
-	if c.cfg.IsPrivate {
-		if err = c.performAuth(socket); err != nil {
-			c.cAuthFail.Inc()
-			return fmt.Errorf("auth: %w", err)
-		}
-		c.cAuthOK.Inc()
-	}
-
 	var i int
 	for i = 0; i < len(subsCopy); i++ {
 		if err = c.sendOp(socket, "subscribe", []any{subsCopy[i].Topic}); err != nil {
-			c.logger.Warn("ws: resubscribe failed",
-				bblog.Str("topic", subsCopy[i].Topic),
-				bblog.Err(err),
-			)
+			return fmt.Errorf("resubscribe %s: %w", subsCopy[i].Topic, err)
 		}
 	}
+
+	if c.cfg.IsPrivate && c.connectedBefore && c.cfg.OnPrivateReconnect != nil {
+		c.cfg.OnPrivateReconnect()
+	}
+	c.connectedBefore = true
 
 	var loopCtx context.Context
 	var loopCancel context.CancelFunc

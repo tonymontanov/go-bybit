@@ -167,6 +167,11 @@ type RestConfig struct {
 
 // WsConfig — WebSocket transport parameters.
 type WsConfig struct {
+	// OnPrivateReconnect runs synchronously after a private connection authenticates
+	// and writes its subscriptions again, before reading new events. The initial
+	// connection does not invoke it. A slow callback delays frame delivery.
+	OnPrivateReconnect func()
+
 	// PublicLinearURL / PublicSpotURL / PublicInverseURL / PublicOptionURL /
 	// PrivateURL — endpoint URLs. Empty values, and values equal to the
 	// production defaults, resolve to the production / testnet / demo

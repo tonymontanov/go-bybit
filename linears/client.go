@@ -114,6 +114,7 @@ func toWsConfig(cfg bybit.Config, url string, private bool) ws.Config {
 	return ws.Config{
 		URL:                     url,
 		IsPrivate:               private,
+		OnPrivateReconnect:      cfg.WS.OnPrivateReconnect,
 		HandshakeTimeout:        cfg.WS.HandshakeTimeout,
 		ReadTimeout:             cfg.WS.ReadTimeout,
 		WriteTimeout:            cfg.WS.WriteTimeout,

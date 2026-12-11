@@ -11,6 +11,12 @@ documented in this file. The project follows [Semantic Versioning].
 
 ## [Unreleased]
 
+## [v2.9.0] — 2026-12-11
+
+- Spot and linears expose `StreamClient.ReconnectPrivate` and
+  `WsConfig.OnPrivateReconnect` for recovering private subscriptions and
+  reconciling missed updates before delivery resumes.
+
 ## [v2.8.2] — 2026-12-08
 
 Spot amend: retCode 10001 is an error again. Behaviour change, no API change.
