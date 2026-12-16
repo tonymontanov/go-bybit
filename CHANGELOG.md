@@ -20,6 +20,9 @@ documented in this file. The project follows [Semantic Versioning].
 - Spot and linears expose `StreamClient.ReconnectPrivate` and
   `WsConfig.OnPrivateReconnect` for recovering private subscriptions and
   reconciling missed updates before delivery resumes.
+- **WS: a failed write while resubscribing now ends the connection attempt.**
+  The supervisor reconnects and retries the registered subscriptions instead
+  of logging a warning and continuing with a partially subscribed connection.
 
 ## [v2.8.2] — 2026-12-08
 

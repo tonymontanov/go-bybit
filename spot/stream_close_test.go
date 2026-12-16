@@ -1,4 +1,4 @@
-// Проверка остановки до первого обращения к лениво создаваемым соединениям.
+// Verify shutdown before the lazily created connections are first accessed.
 package spot
 
 import (
@@ -22,9 +22,9 @@ func TestStreamCloseBeforeFirstWatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err = client.publicConn().Reconnect(); !errors.Is(err, ws.ErrConnClosed) {
-		t.Fatalf("публичный сокет после Close: %v", err)
+		t.Fatalf("public socket after Close: %v", err)
 	}
 	if err = client.privateConn().Reconnect(); !errors.Is(err, ws.ErrConnClosed) {
-		t.Fatalf("приватный сокет после Close: %v", err)
+		t.Fatalf("private socket after Close: %v", err)
 	}
 }

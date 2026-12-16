@@ -127,9 +127,9 @@ func TestContract_GetSymbolInfo(t *testing.T) {
 	if !info.TickSize.Equal(dq("0.10")) {
 		t.Fatalf("TickSize: got %v", info.TickSize)
 	}
-	// Bybit V5 priceFilter содержит minPrice/maxPrice — оба должны
-	// прокидываться, иначе downstream-callers не смогут clamp'ить
-	// цену ордера и получат zero-price после Round (видели в проде на
+	// Bybit V5 priceFilter contains minPrice/maxPrice; both must
+	// be propagated; otherwise downstream callers cannot clamp
+	// the order price and may get a zero price after Round (observed in production on
 	// PARTIUSDT: tickSize=0.00001, maxPrice=199.99998).
 	if !info.MinPrice.Equal(dq("0.10")) {
 		t.Fatalf("MinPrice: got %v", info.MinPrice)

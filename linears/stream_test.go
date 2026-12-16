@@ -769,7 +769,7 @@ func TestStream_WatchWallet_ReusesRESTConverter(t *testing.T) {
 
 // TestStream_Unsubscribe_SendsUnsubscribeFrame verifies that after a live
 // subscription Unsubscribe sends a Bybit V5 {"op":"unsubscribe"} frame for the
-// exact topic over the shared public connection (без Close всего сокета).
+// exact topic over the shared public connection (without closing the entire socket).
 func TestStream_Unsubscribe_SendsUnsubscribeFrame(t *testing.T) {
 	var gotUnsub = make(chan struct{}, 1)
 	var public *fakeWS = newFakeWS(t, func(s *fakeWS) {
@@ -778,9 +778,9 @@ func TestStream_Unsubscribe_SendsUnsubscribeFrame(t *testing.T) {
 			return
 		}
 		_ = s.writeJSON(map[string]any{"op": "subscribe", "success": true, "conn_id": "C"})
-		// Пушим snapshot: клиент подтвердит, что сокет поднят и подписка жива,
-		// ДО того как мы отпишемся (иначе Unsubscribe на ещё-nil сокете лишь
-		// удалит топик из реестра, не отправив unsubscribe-фрейм).
+		// Send a snapshot so the client confirms the socket is up and the subscription is active,
+		// before unsubscribing (otherwise Unsubscribe on a still-nil socket only
+		// removes the topic from the registry without sending an unsubscribe frame).
 		_ = s.writeJSON(map[string]any{
 			"topic": "orderbook.50.BTCUSDT",
 			"type":  "snapshot",
@@ -819,7 +819,7 @@ func TestStream_Unsubscribe_SendsUnsubscribeFrame(t *testing.T) {
 		t.Fatalf("WatchOrderBook: %v", err)
 	}
 
-	// Дожидаемся установления подписки (пришёл snapshot → сокет поднят).
+	// Wait for the subscription to become active (snapshot received → socket is up).
 	select {
 	case <-snaps:
 	case <-time.After(3 * time.Second):
@@ -837,7 +837,7 @@ func TestStream_Unsubscribe_SendsUnsubscribeFrame(t *testing.T) {
 	}
 }
 
-// TestStream_Unsubscribe_EmptyTopicRejected: пустой топик — ошибка валидации.
+// TestStream_Unsubscribe_EmptyTopicRejected: an empty topic is a validation error.
 func TestStream_Unsubscribe_EmptyTopicRejected(t *testing.T) {
 	var lc *Client = newStreamTestClient(t, nil, nil)
 	if err := lc.Stream().Unsubscribe(""); err == nil {
@@ -845,9 +845,9 @@ func TestStream_Unsubscribe_EmptyTopicRejected(t *testing.T) {
 	}
 }
 
-// TestStream_Unsubscribe_NeverConnectedIsNoOp: Unsubscribe на стриме, который
-// ни разу не открывали, — идемпотентный no-op (без сети), и для public, и для
-// private маршрута.
+// TestStream_Unsubscribe_NeverConnectedIsNoOp: Unsubscribe on a stream that
+// was never opened is an idempotent no-op (no network access), for both public and
+// private routes.
 func TestStream_Unsubscribe_NeverConnectedIsNoOp(t *testing.T) {
 	var lc *Client = newStreamTestClient(t, nil, nil)
 	if err := lc.Stream().Unsubscribe("tickers.BTCUSDT"); err != nil {
@@ -858,18 +858,18 @@ func TestStream_Unsubscribe_NeverConnectedIsNoOp(t *testing.T) {
 	}
 }
 
-// TestIsPrivateLinearTopic фиксирует маршрутизацию топиков public↔private.
+// TestIsPrivateLinearTopic checks public↔private topic routing.
 func TestIsPrivateLinearTopic(t *testing.T) {
 	var privateTopics = []string{"order", "position", "execution", "wallet"}
 	for _, tp := range privateTopics {
 		if !isPrivateLinearTopic(tp) {
-			t.Errorf("topic %q должен считаться private", tp)
+			t.Errorf("topic %q must be classified as private", tp)
 		}
 	}
 	var publicTopics = []string{"tickers.BTCUSDT", "publicTrade.BTCUSDT", "orderbook.50.BTCUSDT", "kline.1.BTCUSDT"}
 	for _, tp := range publicTopics {
 		if isPrivateLinearTopic(tp) {
-			t.Errorf("topic %q должен считаться public", tp)
+			t.Errorf("topic %q must be classified as public", tp)
 		}
 	}
 }
