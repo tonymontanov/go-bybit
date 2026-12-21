@@ -44,6 +44,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -65,9 +66,15 @@ const MaxBatchSize = 20
 // Bybit V5 docs §Trade > Place Order: max 36 chars, [A-Za-z0-9_.-].
 var orderLinkIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.\-]{1,36}$`)
 
+type tradingParent interface {
+	rest() restDoer
+	Account() *AccountClient
+	signerEnabled() bool
+}
+
 // TradingClient — trading sub-client.
 type TradingClient struct {
-	c *Client
+	c tradingParent
 
 	mu          sync.RWMutex
 	clOrdToOrd  map[string]string
@@ -75,7 +82,7 @@ type TradingClient struct {
 	createdAtMs map[string]int64 // clOrdId → ms; powers CancelForgottenOrders
 }
 
-func newTradingClient(c *Client) *TradingClient {
+func newTradingClient(c tradingParent) *TradingClient {
 	return &TradingClient{
 		c:           c,
 		clOrdToOrd:  make(map[string]string, 1024),
@@ -408,38 +415,35 @@ func (t *TradingClient) createBatchChunk(ctx context.Context, chunk []types.Crea
 	return out, nil
 }
 
-// ModifyBatchOrders amends a batch of orders.
+// ModifyBatchOrders amends a batch of orders. Rows without a reliable
+// reply have ReplyMissing set and no update timestamp.
+// A status count mismatch makes the entire chunk ambiguous.
 func (t *TradingClient) ModifyBatchOrders(ctx context.Context, reqs []types.ModifyOrderRequest) ([]types.BatchOrderResult, error) {
 	if len(reqs) == 0 {
 		return nil, nil
 	}
-	var out []types.BatchOrderResult = make([]types.BatchOrderResult, 0, len(reqs))
+	var out []types.BatchOrderResult = placeholderBatchModifyResults(reqs)
 	var aggErrs []error
 
-	var chunkStart int
-	for chunkStart = 0; chunkStart < len(reqs); chunkStart += MaxBatchSize {
-		var chunkEnd int = chunkStart + MaxBatchSize
+	var batch batchReplyState
+	for batch.offset = 0; batch.offset < len(reqs); batch.offset += MaxBatchSize {
+		var chunkEnd int = batch.offset + MaxBatchSize
 		if chunkEnd > len(reqs) {
 			chunkEnd = len(reqs)
 		}
-		var chunkResult []types.BatchOrderResult
-		var err error
-		chunkResult, err = t.modifyBatchChunk(ctx, reqs[chunkStart:chunkEnd])
-		out = append(out, chunkResult...)
+		batch.rows = out[batch.offset:chunkEnd]
+		var err error = t.modifyBatchChunk(ctx, reqs[batch.offset:chunkEnd], &batch)
 		if err != nil {
 			aggErrs = append(aggErrs, err)
 		}
 	}
-	if len(aggErrs) > 0 {
-		return out, errors.Join(aggErrs...)
-	}
-	return out, nil
+	return out, batch.joinErrors(aggErrs)
 }
 
-func (t *TradingClient) modifyBatchChunk(ctx context.Context, chunk []types.ModifyOrderRequest) ([]types.BatchOrderResult, error) {
+func (t *TradingClient) modifyBatchChunk(ctx context.Context, chunk []types.ModifyOrderRequest, batch *batchReplyState) error {
 	var bodies []map[string]any = make([]map[string]any, 0, len(chunk))
 	var bodyErrs []error
-	var keptIdx []int
+	var keptIdx []int = make([]int, 0, len(chunk))
 	var i int
 	for i = 0; i < len(chunk); i++ {
 		var b map[string]any
@@ -453,9 +457,8 @@ func (t *TradingClient) modifyBatchChunk(ctx context.Context, chunk []types.Modi
 		bodies = append(bodies, b)
 		keptIdx = append(keptIdx, i)
 	}
-	var out []types.BatchOrderResult = placeholderBatchModifyResults(chunk)
 	if len(bodies) == 0 {
-		return out, errors.Join(bodyErrs...)
+		return errors.Join(bodyErrs...)
 	}
 
 	var envelope = map[string]any{
@@ -477,99 +480,58 @@ func (t *TradingClient) modifyBatchChunk(ctx context.Context, chunk []types.Modi
 		},
 	})
 	if err != nil {
-		return out, err
+		return err
 	}
 
-	var resultPayload batchListPayload
-	if err = resp.UnmarshalResult(&resultPayload); err != nil {
-		return out, bybit.NewError(bybit.ErrorKindUnknown, "", "trading.ModifyBatchOrders: parse result", err)
-	}
-	var extPayload batchExtListPayload
-	if err = unmarshalRetExt(resp, &extPayload); err != nil {
-		return out, bybit.NewError(bybit.ErrorKindUnknown, "", "trading.ModifyBatchOrders: parse retExtInfo", err)
-	}
-
-	var aggErrs []error = bodyErrs
+	err = t.applyBatchReply(resp, rateLimits, keptIdx, bodyErrs, batch)
 	var now int64 = time.Now().UnixMilli()
-	var rowIdx int
-	for rowIdx = 0; rowIdx < len(keptIdx); rowIdx++ {
-		var inputIdx int = keptIdx[rowIdx]
-		var src types.ModifyOrderRequest = chunk[inputIdx]
-
-		var orderID string
-		var orderLinkID string
-		if rowIdx < len(resultPayload.List) {
-			orderID = resultPayload.List[rowIdx].OrderID
-			orderLinkID = resultPayload.List[rowIdx].OrderLinkID
-		}
-		var code int
-		var msg string
-		if rowIdx < len(extPayload.List) {
-			code = extPayload.List[rowIdx].Code
-			msg = extPayload.List[rowIdx].Msg
-		}
-		var info types.OrderInfo = types.OrderInfo{
-			OrderID:       orderID,
-			ClientOrderID: orderLinkID,
-			Symbol:        src.Symbol,
-			Price:         src.NewPrice,
-			Quantity:      src.NewQuantity,
-			LeavesQty:     src.NewQuantity,
-			UpdatedAtMs:   now,
-			RateLimits:    rateLimits,
-		}
-		if code != 0 {
-			info.RejectReason = msg
-			aggErrs = append(aggErrs, &bybit.Error{
-				Kind:      bybit.MapBybitCode(strconv.Itoa(code), msg),
-				BybitCode: strconv.Itoa(code),
-				Message:   msg,
-			})
-		}
-		out[inputIdx] = types.BatchOrderResult{
-			Order:   info,
-			Code:    code,
-			Message: msg,
+	for i = range batch.rows {
+		if batch.rows[i].IsOK() {
+			var order *types.OrderInfo = &batch.rows[i].Order
+			order.Price = chunk[i].NewPrice
+			order.Quantity = chunk[i].NewQuantity
+			order.LeavesQty = chunk[i].NewQuantity
+			order.UpdatedAtMs = now
 		}
 	}
-	if len(aggErrs) > 0 {
-		return out, errors.Join(aggErrs...)
-	}
-	return out, nil
+	return err
 }
 
-// CancelBatchOrders cancels a batch of orders.
+// CancelBatchOrders cancels a batch of orders. Rows without a reliable
+// reply have ReplyMissing set and keep their cached ID mappings.
+// A status count mismatch makes the entire chunk ambiguous.
 func (t *TradingClient) CancelBatchOrders(ctx context.Context, reqs []types.CancelOrderRequest) ([]types.BatchOrderResult, error) {
 	if len(reqs) == 0 {
 		return nil, nil
 	}
-	var out []types.BatchOrderResult = make([]types.BatchOrderResult, 0, len(reqs))
+	var out []types.BatchOrderResult = placeholderBatchCancelResults(reqs)
 	var aggErrs []error
 
-	var chunkStart int
-	for chunkStart = 0; chunkStart < len(reqs); chunkStart += MaxBatchSize {
-		var chunkEnd int = chunkStart + MaxBatchSize
+	var batch batchReplyState = batchReplyState{cancel: true}
+	if len(reqs) > MaxBatchSize {
+		// Earlier chunks remove live mappings before the next REST call.
+		// Keep confirmed pairs local to this call for later conflict checks.
+		batch.cancelledByClient = make(map[string]string, len(reqs))
+		batch.cancelledByOrder = make(map[string]string, len(reqs))
+	}
+	for batch.offset = 0; batch.offset < len(reqs); batch.offset += MaxBatchSize {
+		var chunkEnd int = batch.offset + MaxBatchSize
 		if chunkEnd > len(reqs) {
 			chunkEnd = len(reqs)
 		}
-		var chunkResult []types.BatchOrderResult
-		var err error
-		chunkResult, err = t.cancelBatchChunk(ctx, reqs[chunkStart:chunkEnd])
-		out = append(out, chunkResult...)
+		batch.rows = out[batch.offset:chunkEnd]
+		var err error = t.cancelBatchChunk(ctx, reqs[batch.offset:chunkEnd], &batch)
 		if err != nil {
 			aggErrs = append(aggErrs, err)
 		}
 	}
-	if len(aggErrs) > 0 {
-		return out, errors.Join(aggErrs...)
-	}
-	return out, nil
+	return out, batch.joinErrors(aggErrs)
 }
 
-func (t *TradingClient) cancelBatchChunk(ctx context.Context, chunk []types.CancelOrderRequest) ([]types.BatchOrderResult, error) {
+func (t *TradingClient) cancelBatchChunk(ctx context.Context, chunk []types.CancelOrderRequest, batch *batchReplyState) error {
 	var bodies []map[string]any = make([]map[string]any, 0, len(chunk))
 	var bodyErrs []error
-	var keptIdx []int
+	var keptIdx []int = make([]int, 0, len(chunk))
 	var i int
 	for i = 0; i < len(chunk); i++ {
 		var b map[string]any
@@ -583,9 +545,8 @@ func (t *TradingClient) cancelBatchChunk(ctx context.Context, chunk []types.Canc
 		bodies = append(bodies, b)
 		keptIdx = append(keptIdx, i)
 	}
-	var out []types.BatchOrderResult = placeholderBatchCancelResults(chunk)
 	if len(bodies) == 0 {
-		return out, errors.Join(bodyErrs...)
+		return errors.Join(bodyErrs...)
 	}
 
 	var envelope = map[string]any{
@@ -607,65 +568,158 @@ func (t *TradingClient) cancelBatchChunk(ctx context.Context, chunk []types.Canc
 		},
 	})
 	if err != nil {
-		return out, err
+		return err
 	}
 
-	var resultPayload batchListPayload
-	if err = resp.UnmarshalResult(&resultPayload); err != nil {
-		return out, bybit.NewError(bybit.ErrorKindUnknown, "", "trading.CancelBatchOrders: parse result", err)
+	return t.applyBatchReply(resp, rateLimits, keptIdx, bodyErrs, batch)
+}
+
+// Keep validation and exchange errors ahead of missing replies across all
+// chunks so errors.As still finds the original failure.
+type batchReplyState struct {
+	rows        []types.BatchOrderResult // current chunk of the final result
+	cancel      bool
+	offset      int
+	unknownErrs []error
+
+	cancelledByClient map[string]string
+	cancelledByOrder  map[string]string
+}
+
+func (batch *batchReplyState) joinErrors(errs []error) error {
+	errs = append(errs, batch.unknownErrs...)
+	return errors.Join(errs...)
+}
+
+// applyBatchReply aligns both lists with the requests actually sent.
+// A placeholder stays unknown until its own reply has been verified.
+func (t *TradingClient) applyBatchReply(resp rest.Response, rateLimits map[string]string, keptIdx []int, aggErrs []error, batch *batchReplyState) error {
+	var operation string = "trading.ModifyBatchOrders"
+	if batch.cancel {
+		operation = "trading.CancelBatchOrders"
 	}
-	var extPayload batchExtListPayload
-	if err = unmarshalRetExt(resp, &extPayload); err != nil {
-		return out, bybit.NewError(bybit.ErrorKindUnknown, "", "trading.CancelBatchOrders: parse retExtInfo", err)
+	var result batchListPayload
+	result.List = make([]batchListEntry, 0, len(keptIdx))
+	if err := resp.UnmarshalResult(&result); err != nil {
+		return bybit.NewError(bybit.ErrorKindUnknown, "", operation+": parse result", err)
+	}
+	var statuses batchReplyStatuses
+	if err := statuses.decode(resp, len(keptIdx)); err != nil {
+		return bybit.NewError(bybit.ErrorKindUnknown, "", operation+": parse retExtInfo", err)
 	}
 
-	var aggErrs []error = bodyErrs
-	var rowIdx int
-	for rowIdx = 0; rowIdx < len(keptIdx); rowIdx++ {
-		var inputIdx int = keptIdx[rowIdx]
-		var src types.CancelOrderRequest = chunk[inputIdx]
+	// Statuses have no IDs. With a missing status, even equally short
+	// lists cannot show that the same request was omitted from both.
+	if len(statuses.list) == len(keptIdx) {
+		if len(result.List) > len(keptIdx) {
+			// Extra identifiers make the success positions ambiguous.
+			result.List = nil
+		}
+		t.alignBatchReply(batch, keptIdx, result.List, &statuses)
+	}
 
-		var orderID string
-		var orderLinkID string
-		if rowIdx < len(resultPayload.List) {
-			orderID = resultPayload.List[rowIdx].OrderID
-			orderLinkID = resultPayload.List[rowIdx].OrderLinkID
-		}
-		var code int
-		var msg string
-		if rowIdx < len(extPayload.List) {
-			code = extPayload.List[rowIdx].Code
-			msg = extPayload.List[rowIdx].Msg
-		}
-		var info types.OrderInfo = types.OrderInfo{
-			OrderID:       orderID,
-			ClientOrderID: orderLinkID,
-			Symbol:        src.Symbol,
-			Status:        types.OrderStatusCancelled,
-			RateLimits:    rateLimits,
-		}
-		if code != 0 {
-			info.Status = ""
-			info.RejectReason = msg
-			aggErrs = append(aggErrs, &bybit.Error{
-				Kind:      bybit.MapBybitCode(strconv.Itoa(code), msg),
-				BybitCode: strconv.Itoa(code),
-				Message:   msg,
-			})
-		} else {
-			t.forgetMappingByClOrdOrOrd(orderLinkID, orderID)
-			t.forgetMappingByClOrdOrOrd(src.ClientOrderID, src.OrderID)
-		}
-		out[inputIdx] = types.BatchOrderResult{
-			Order:   info,
-			Code:    code,
-			Message: msg,
+	var inputIdx int
+	for _, inputIdx = range keptIdx {
+		var row *types.BatchOrderResult = &batch.rows[inputIdx]
+		row.Order.RateLimits = rateLimits
+		if row.ReplyMissing {
+			batch.unknownErrs = append(batch.unknownErrs, bybit.NewError(bybit.ErrorKindUnknown, "",
+				fmt.Sprintf("%s[%d]: missing or mismatched batch reply", operation, batch.offset+inputIdx), nil))
 		}
 	}
-	if len(aggErrs) > 0 {
-		return out, errors.Join(aggErrs...)
+	// Preserve every exchange error in wire order, including extra
+	// statuses that cannot be attributed to individual requests.
+	var status batchExtListEntry
+	for _, status = range statuses.list {
+		if status.Code != 0 {
+			var code string = strconv.Itoa(status.Code)
+			aggErrs = append(aggErrs, bybit.NewError(bybit.MapBybitCode(code, status.Msg), code, status.Msg, nil))
+		}
 	}
-	return out, nil
+	return errors.Join(aggErrs...)
+}
+
+// Validate every row against the same mapping snapshot before removing
+// any IDs. Keep decoding and error construction outside the lock.
+func (t *TradingClient) alignBatchReply(batch *batchReplyState, keptIdx []int, ids []batchListEntry, statuses *batchReplyStatuses) {
+	var conflicts [MaxBatchSize]bool = conflictingBatchIDs(ids)
+	if batch.cancel {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+	} else {
+		t.mu.RLock()
+		defer t.mu.RUnlock()
+	}
+	var i int
+	for i = range statuses.list {
+		if statuses.missing[i] {
+			continue
+		}
+		var row *types.BatchOrderResult = &batch.rows[keptIdx[i]]
+		var status batchExtListEntry = statuses.list[i]
+		// A full status list identifies rejections by request index. The
+		// result list can omit rejected orders and shift later IDs left.
+		// Never copy a foreign ID or confirm a success without a match.
+		var matched bool = i < len(ids) && !conflicts[i] && ids[i].matches(&row.Order) &&
+			t.matchesMappingLocked(ids[i].OrderLinkID, ids[i].OrderID, batch)
+		if status.Code == 0 && !matched {
+			continue
+		}
+		row.ReplyMissing = false
+		row.Code = status.Code
+		row.Message = status.Msg
+		if matched {
+			row.Order.OrderID = ids[i].OrderID
+			row.Order.ClientOrderID = ids[i].OrderLinkID
+		}
+		if row.Code != 0 {
+			row.Order.RejectReason = row.Message
+		}
+	}
+	if batch.cancel {
+		for _, i = range keptIdx {
+			var row *types.BatchOrderResult = &batch.rows[i]
+			if row.IsOK() {
+				row.Order.Status = types.OrderStatusCancelled
+				var clientID, orderID = t.forgetMappingLocked(row.Order.ClientOrderID, row.Order.OrderID)
+				if batch.cancelledByClient != nil && clientID != "" && orderID != "" {
+					batch.cancelledByClient[clientID] = orderID
+					batch.cancelledByOrder[orderID] = clientID
+				}
+			}
+		}
+	}
+}
+
+// Check the whole reply before a cancellation can erase evidence of a
+// conflicting pair. The bound is MaxBatchSize, independent of input size.
+func conflictingBatchIDs(ids []batchListEntry) (conflicts [MaxBatchSize]bool) {
+	var i, j int
+	for i = 0; i < len(ids) && i < MaxBatchSize; i++ {
+		if ids[i].OrderID == "" || ids[i].OrderLinkID == "" {
+			continue
+		}
+		for j = 0; j < i; j++ {
+			if ids[j].OrderID == "" || ids[j].OrderLinkID == "" {
+				continue
+			}
+			if (ids[i].OrderID == ids[j].OrderID) != (ids[i].OrderLinkID == ids[j].OrderLinkID) {
+				conflicts[i], conflicts[j] = true, true
+			}
+		}
+	}
+	return conflicts
+}
+
+func (ids batchListEntry) matches(order *types.OrderInfo) bool {
+	if (ids.Symbol != "" && ids.Symbol != order.Symbol) ||
+		(ids.Category != "" && ids.Category != string(types.CategoryLinear)) {
+		return false
+	}
+	if order.OrderID != "" {
+		return ids.OrderID == order.OrderID
+	}
+	return ids.OrderLinkID == order.ClientOrderID
 }
 
 // ---------------------------------------------------------------------
@@ -727,9 +781,8 @@ func (t *TradingClient) CancelAllOrders(ctx context.Context, symbol string) ([]t
 }
 
 // CancelForgottenOrders cancels every open order whose CreatedAtMs is
-// older than maxAge. Returns the list of orders that the SDK ATTEMPTED
-// to cancel — inspect the per-row Code in the second return value to see
-// which sub-requests succeeded.
+// older than maxAge. Returns the list of orders that the SDK attempted
+// to cancel. Check IsOK on each result to see which requests succeeded.
 func (t *TradingClient) CancelForgottenOrders(ctx context.Context, symbol string, maxAge time.Duration) ([]types.BatchOrderResult, error) {
 	if symbol == "" {
 		return nil, bybit.NewError(bybit.ErrorKindInvalidRequest, "", "trading.CancelForgottenOrders: symbol is empty", nil)
@@ -926,6 +979,48 @@ type batchExtListEntry struct {
 	Msg  string `json:"msg"`
 }
 
+type batchReplyStatuses struct {
+	list    []batchExtListEntry
+	missing [MaxBatchSize]bool
+}
+
+func (s *batchReplyStatuses) decode(resp rest.Response, count int) error {
+	// The codec leaves absent or null integer fields untouched. Seed the
+	// existing elements to distinguish an explicit zero without allocating
+	// a pointer per row on the normal path.
+	var payload batchExtListPayload
+	payload.List = make([]batchExtListEntry, count)
+	var i int
+	for i = range payload.List {
+		payload.List[i].Code = math.MinInt
+	}
+	if err := unmarshalRetExt(resp, &payload); err != nil {
+		return err
+	}
+	s.list = payload.List
+	var limit int = min(count, len(s.list))
+	for i = 0; i < limit; i++ {
+		if s.list[i].Code != math.MinInt {
+			continue
+		}
+		// The seed itself is a valid integer. Only on this uncommon path,
+		// decode again with zero defaults. Explicit codes agree in both.
+		var check batchExtListPayload
+		if err := unmarshalRetExt(resp, &check); err != nil {
+			return err
+		}
+		var j int
+		for j = i; j < limit; j++ {
+			s.missing[j] = j >= len(check.List) || s.list[j].Code != check.List[j].Code
+		}
+		// Keep only wire codes in the list used for error aggregation.
+		// Missing codes now have their zero default and a separate flag.
+		s.list = check.List
+		break
+	}
+	return nil
+}
+
 // unmarshalRetExt safely decodes resp.RetExtInfo into dest. Empty / null
 // retExtInfo is treated as "no per-row info" — not an error.
 func unmarshalRetExt(resp rest.Response, dest any) error {
@@ -967,12 +1062,11 @@ func placeholderBatchModifyResults(chunk []types.ModifyOrderRequest) []types.Bat
 	var i int
 	for i = 0; i < len(chunk); i++ {
 		out[i] = types.BatchOrderResult{
+			ReplyMissing: true,
 			Order: types.OrderInfo{
 				Symbol:        chunk[i].Symbol,
 				OrderID:       chunk[i].OrderID,
 				ClientOrderID: chunk[i].ClientOrderID,
-				Price:         chunk[i].NewPrice,
-				Quantity:      chunk[i].NewQuantity,
 			},
 		}
 	}
@@ -984,6 +1078,7 @@ func placeholderBatchCancelResults(chunk []types.CancelOrderRequest) []types.Bat
 	var i int
 	for i = 0; i < len(chunk); i++ {
 		out[i] = types.BatchOrderResult{
+			ReplyMissing: true,
 			Order: types.OrderInfo{
 				Symbol:        chunk[i].Symbol,
 				OrderID:       chunk[i].OrderID,
@@ -1099,15 +1194,40 @@ func (t *TradingClient) forgetMappingByClOrdOrOrd(clOrdID, ordID string) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.forgetMappingLocked(clOrdID, ordID)
+}
+
+func (t *TradingClient) resolveMappingLocked(clOrdID, ordID string) (string, string) {
 	if clOrdID == "" {
 		clOrdID = t.ordToClOrd[ordID]
 	}
 	if ordID == "" {
 		ordID = t.clOrdToOrd[clOrdID]
 	}
+	return clOrdID, ordID
+}
+
+func (t *TradingClient) forgetMappingLocked(clOrdID, ordID string) (string, string) {
+	clOrdID, ordID = t.resolveMappingLocked(clOrdID, ordID)
 	delete(t.clOrdToOrd, clOrdID)
 	delete(t.ordToClOrd, ordID)
 	delete(t.createdAtMs, clOrdID)
+	return clOrdID, ordID
+}
+
+func (t *TradingClient) matchesMappingLocked(clOrdID, ordID string, batch *batchReplyState) bool {
+	clOrdID, ordID = t.resolveMappingLocked(clOrdID, ordID)
+	if clOrdID == "" || ordID == "" {
+		return true
+	}
+	return matchesIDPair(clOrdID, ordID, t.clOrdToOrd, t.ordToClOrd) &&
+		(batch.cancelledByClient == nil || matchesIDPair(clOrdID, ordID, batch.cancelledByClient, batch.cancelledByOrder))
+}
+
+func matchesIDPair(clOrdID, ordID string, byClient, byOrder map[string]string) bool {
+	var knownOrder string = byClient[clOrdID]
+	var knownClient string = byOrder[ordID]
+	return (knownOrder == "" || knownOrder == ordID) && (knownClient == "" || knownClient == clOrdID)
 }
 
 // OrderIDByClientID returns the exchange OrderID for a known
